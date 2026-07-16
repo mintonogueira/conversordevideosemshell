@@ -1,0 +1,131 @@
+#!/bin/bash
+# Autor: AJMN
+# Converte qualquer vídeo para MKV, preservando os originais.
+# Verifica e instala dependências via pacman quando necessário,
+# confere se o ffmpeg tem os componentes usados no fallback de recodificação,
+# e injeta o nome limpo do arquivo nos metadados.
+
+shopt -s nullglob nocaseglob
+
+# ---------------------------------------------------------------
+# 1. Dependências: verifica e oferece instalar via pacman
+# ---------------------------------------------------------------
+instalar_pacote() {
+    pacote="$1"
+    printf "O pacote '%s' não foi encontrado. Instalar agora com pacman? [S/n] " "$pacote"
+    read -r resposta
+    case "$resposta" in
+        [nN]*) return 1 ;;
+        *)
+            sudo pacman -S --needed --noconfirm "$pacote"
+            return $?
+            ;;
+    esac
+}
+
+if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+    echo "Aviso: 'ffmpeg'/'ffprobe' não encontrado(s)."
+    instalar_pacote ffmpeg || { echo "Erro: ffmpeg é obrigatório. Abortando."; exit 1; }
+fi
+
+if ! command -v mkvpropedit >/dev/null 2>&1; then
+    echo "Aviso: 'mkvpropedit' não encontrado."
+    instalar_pacote mkvtoolnix-cli || { echo "Erro: mkvtoolnix-cli é obrigatório. Abortando."; exit 1; }
+fi
+
+# ---------------------------------------------------------------
+# 2. Confere se o ffmpeg instalado tem os componentes usados no fallback
+#    de recodificação (para vídeos com codec incompatível com o MKV,
+#    ex.: RealVideo/RealAudio de arquivos .rmvb)
+# ---------------------------------------------------------------
+config_ffmpeg="$(ffmpeg -hide_banner -version 2>/dev/null | grep -m1 '^configuration:')"
+
+checar_componente() {
+    flag="$1"
+    descricao="$2"
+    if [[ "$config_ffmpeg" != *"$flag"* ]]; then
+        echo "Aviso: seu ffmpeg não foi compilado com $descricao ($flag)."
+        echo "       O fallback de recodificação pode falhar. Reinstale com: sudo pacman -S ffmpeg"
+    fi
+}
+checar_componente "--enable-libx264" "suporte a H.264"
+
+# ---------------------------------------------------------------
+# 3. Diretório de destino
+# ---------------------------------------------------------------
+PASTA_DESTINO="convertidos"
+mkdir -p "$PASTA_DESTINO" || { echo "Erro: não foi possível criar '$PASTA_DESTINO'."; exit 1; }
+
+# ---------------------------------------------------------------
+# 4. Conversão com fallback progressivo:
+#    copy -> copy sem legenda -> recodificação completa
+# ---------------------------------------------------------------
+converter_video() {
+    origem="$1"
+    destino="$2"
+    erro_tmp="$(mktemp)"
+
+    if ffmpeg -y -i "$origem" -c copy "$destino" -loglevel error 2>"$erro_tmp"; then
+        rm -f "$erro_tmp"; return 0
+    fi
+
+    rm -f "$destino"
+    if ffmpeg -y -i "$origem" -c copy -sn "$destino" -loglevel error 2>"$erro_tmp"; then
+        echo "  -> Aviso: legenda(s) embutida(s) descartada(s) (incompatível com MKV)."
+        rm -f "$erro_tmp"; return 0
+    fi
+
+    rm -f "$destino"
+    echo "  -> Remux direto falhou, recodificando (mais lento)..."
+    if ffmpeg -y -i "$origem" -c:v libx264 -crf 18 -preset medium -c:a aac -b:a 192k "$destino" -loglevel error 2>"$erro_tmp"; then
+        rm -f "$erro_tmp"; return 0
+    fi
+
+    echo "  -> Erro do ffmpeg:"
+    sed 's/^/     /' "$erro_tmp"
+    rm -f "$erro_tmp" "$destino"
+    return 1
+}
+
+# extensões de vídeo reconhecidas (nocaseglob cobre maiúsculas/minúsculas)
+EXTENSOES="mp4 m4v mkv avi mov wmv flv webm mpg mpeg ts mts m2ts vob ogv 3gp 3g2 asf rm rmvb divx f4v mxf"
+
+tentados=0
+sucesso=0
+
+for ext in $EXTENSOES; do
+    for video in *."$ext"; do
+        tentados=$((tentados + 1))
+        nome_limpo="${video%.*}"
+        arquivo_alvo="$PASTA_DESTINO/$nome_limpo.mkv"
+
+        if [ -e "$arquivo_alvo" ]; then
+            echo "Aviso: colisão de nome com '$nome_limpo.mkv', renomeando destino."
+            arquivo_alvo="$PASTA_DESTINO/${nome_limpo}_${ext}.mkv"
+        fi
+
+        echo "Processando: [$video]"
+
+        if converter_video "$video" "$arquivo_alvo"; then
+            if mkvpropedit "$arquivo_alvo" --edit info --set title="$nome_limpo" >/dev/null 2>&1; then
+                echo "  -> Sucesso! Arquivo salvo e metadados injetados."
+            else
+                echo "  -> Aviso: convertido, mas falha ao injetar metadados."
+            fi
+            sucesso=$((sucesso + 1))
+        else
+            echo "  -> Erro: não foi possível converter [$video]. Pulando."
+        fi
+    done
+done
+
+# ---------------------------------------------------------------
+# 5. Relatório final
+# ---------------------------------------------------------------
+if [ "$tentados" -eq 0 ]; then
+    echo "Nenhum arquivo de vídeo reconhecido foi encontrado neste diretório."
+else
+    echo "---------------------------------------------------"
+    echo "Operação concluída! $sucesso de $tentados vídeo(s) convertido(s) com sucesso."
+    echo "Os arquivos padronizados encontram-se em: ./$PASTA_DESTINO/"
+fi
