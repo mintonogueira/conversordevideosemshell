@@ -1,0 +1,256 @@
+#!/bin/bash
+# Autor: AJMN
+# Converte qualquer vídeo para MKV ou MP4 (escolha interativa), preservando os originais.
+# Verifica e instala dependências via pacman (Arch), assegura a presença dos codecs libx264 e aac,
+# injeta o nome limpo nos metadados e preserva todas as faixas de áudio.
+
+shopt -s nullglob nocaseglob
+
+# ---------------------------------------------------------------
+# 1. Funções auxiliares
+# ---------------------------------------------------------------
+instalar_pacote() {
+    local pacote="$1"
+    printf "O pacote '%s' não foi encontrado. Instalar agora com pacman? [S/n] " "$pacote"
+    if [ -t 0 ]; then
+        read -r resposta
+    else
+        resposta="S"
+        echo "(ambiente não interativo, instalando automaticamente)"
+    fi
+    case "$resposta" in
+        [nN]*) return 1 ;;
+        *) sudo pacman -S --needed --noconfirm "$pacote" ;;
+    esac
+}
+
+# Garante que o ffmpeg instalado tenha suporte aos encoders libx264 e aac
+garantir_codecs() {
+    local encoder necessario=0
+    for encoder in libx264 aac; do
+        if ! ffmpeg -hide_banner -encoders 2>/dev/null | grep -q "^\s.*\s$encoder\s"; then
+            echo "AVISO: Encoder '$encoder' não encontrado no ffmpeg."
+            necessario=1
+        fi
+    done
+    if [ $necessario -eq 1 ]; then
+        echo "Tentando corrigir reinstalando o ffmpeg com todos os codecs (pacman -S ffmpeg)..."
+        sudo pacman -S --needed --noconfirm ffmpeg || {
+            echo "ERRO: Não foi possível reinstalar o ffmpeg. Codecs ausentes."
+            return 1
+        }
+        # Verifica novamente após reinstalação
+        for encoder in libx264 aac; do
+            if ! ffmpeg -hide_banner -encoders 2>/dev/null | grep -q "^\s.*\s$encoder\s"; then
+                echo "ERRO CRÍTICO: O encoder '$encoder' continua indisponível mesmo após reinstalação."
+                echo "Verifique sua instalação do ffmpeg. O script não pode continuar."
+                return 1
+            fi
+        done
+        echo "Codecs verificados com sucesso."
+    fi
+    return 0
+}
+
+# Escapa caracteres perigosos para uso seguro em título (evita injeção de comandos)
+sanitize_title() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/\$/\\$/g' -e 's/"/\\"/g' -e 's/`/\\`/g'
+}
+
+# Injeção de metadados compatível com MKV e MP4
+injetar_metadados() {
+    local arquivo="$1" titulo="$2" formato="$3"
+    local tmp_meta
+
+    if [ "$formato" = "mkv" ]; then
+        mkvpropedit "$arquivo" --edit info --set "title=$titulo" >/dev/null 2>&1
+    elif [ "$formato" = "mp4" ]; then
+        tmp_meta="${arquivo%.mp4}_meta_tmp.mp4"
+        if ffmpeg -y -i "$arquivo" -metadata title="$titulo" -codec copy -loglevel error "$tmp_meta" 2>/dev/null; then
+            mv "$tmp_meta" "$arquivo"
+        else
+            rm -f "$tmp_meta"
+            return 1
+        fi
+    fi
+}
+
+# ---------------------------------------------------------------
+# 2. Escolha do formato (argumento ou interativo)
+# ---------------------------------------------------------------
+FORMATO="mkv"   # padrão
+
+if [ $# -ge 1 ]; then
+    case "$1" in
+        mkv|MKV) FORMATO="mkv" ;;
+        mp4|MP4) FORMATO="mp4" ;;
+        *)
+            echo "Uso: $0 [mkv|mp4]"
+            echo "Se nenhum argumento for fornecido, será perguntado interativamente."
+            exit 1
+            ;;
+    esac
+else
+    if [ -t 0 ]; then
+        echo "Escolha o formato de saída:"
+        echo "  1) MKV (recomendado para múltiplas faixas e legendas)"
+        echo "  2) MP4"
+        printf "Opção [1/2]: "
+        read -r escolha
+        case "$escolha" in
+            1|mkv|MKV) FORMATO="mkv" ;;
+            2|mp4|MP4) FORMATO="mp4" ;;
+            *) echo "Opção inválida, usando MKV como padrão." ; FORMATO="mkv" ;;
+        esac
+    else
+        echo "Ambiente não interativo: usando formato MKV."
+    fi
+fi
+
+EXT_SAIDA=".${FORMATO}"
+echo "Formato escolhido: ${FORMATO^^} (extensão $EXT_SAIDA)"
+echo "---------------------------------------------------"
+
+# ---------------------------------------------------------------
+# 3. Dependências: verifica e instala (ffmpeg, mkvpropedit se MKV)
+# ---------------------------------------------------------------
+if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+    echo "Aviso: 'ffmpeg'/'ffprobe' não encontrado(s)."
+    instalar_pacote ffmpeg || { echo "Erro: ffmpeg é obrigatório. Abortando."; exit 1; }
+fi
+
+# Garantir que os encoders necessários estejam presentes
+garantir_codecs || exit 1
+
+if [ "$FORMATO" = "mkv" ]; then
+    if ! command -v mkvpropedit >/dev/null 2>&1; then
+        echo "Aviso: 'mkvpropedit' não encontrado."
+        instalar_pacote mkvtoolnix-cli || { echo "Erro: mkvtoolnix-cli é obrigatório para MKV. Abortando."; exit 1; }
+    fi
+fi
+
+# ---------------------------------------------------------------
+# 4. Diretório de destino
+# ---------------------------------------------------------------
+PASTA_DESTINO="convertidos"
+mkdir -p "$PASTA_DESTINO" || { echo "Erro: não foi possível criar '$PASTA_DESTINO'."; exit 1; }
+
+# ---------------------------------------------------------------
+# 5. Função de conversão com fallback progressivo (preserva multi-áudio)
+# ---------------------------------------------------------------
+converter_video() {
+    local origem="$1" destino="$2"
+    local erro_tmp sucesso=1
+    erro_tmp="$(mktemp)"
+
+    # 1ª tentativa: remux direto (cópia de codecs)
+    if ffmpeg -y -i "$origem" -c copy "$destino" -loglevel error 2>"$erro_tmp"; then
+        sucesso=0
+    else
+        rm -f "$destino"
+        # 2ª tentativa: remux sem legendas
+        if ffmpeg -y -i "$origem" -c copy -sn "$destino" -loglevel error 2>"$erro_tmp"; then
+            echo "  -> Aviso: legenda(s) embutida(s) descartada(s) (incompatível com o formato)."
+            sucesso=0
+        else
+            rm -f "$destino"
+            echo "  -> Remux direto falhou, recodificando (mais lento)..."
+
+            # 3ª tentativa: recodificação para H.264 + AAC, preservando todos os áudios e legendas
+            if ffmpeg -y -i "$origem" \
+                 -c:v libx264 -crf 18 -preset medium \
+                 -map 0:v? \
+                 -map 0:a? -c:a aac -b:a 192k \
+                 -map 0:s? -c:s copy \
+                 -map_metadata 0 \
+                 "$destino" -loglevel error 2>"$erro_tmp"; then
+                sucesso=0
+            else
+                echo "  -> Erro do ffmpeg:"
+                sed 's/^/     /' "$erro_tmp"
+                sucesso=1
+            fi
+        fi
+    fi
+
+    rm -f "$erro_tmp"
+    return $sucesso
+}
+
+# ---------------------------------------------------------------
+# 6. Tratamento de interrupção (limpa destino parcial)
+# ---------------------------------------------------------------
+destino_atual=""
+cleanup() {
+    echo ""
+    echo "Interrompido. Limpando arquivos temporários..."
+    if [[ -n "${destino_atual:-}" && -f "$destino_atual" ]]; then
+        rm -f "$destino_atual"
+    fi
+    exit 1
+}
+trap cleanup SIGINT SIGTERM
+
+# ---------------------------------------------------------------
+# 7. Processamento dos arquivos de vídeo
+# ---------------------------------------------------------------
+EXTENSOES="mp4 m4v mkv avi mov wmv flv webm mpg mpeg ts mts m2ts vob ogv 3gp 3g2 asf rm rmvb divx f4v mxf"
+
+tentados=0
+sucesso=0
+
+for ext in $EXTENSOES; do
+    videos=( *."$ext" )
+    [[ ${#videos[@]} -gt 0 ]] || continue
+
+    for video in "${videos[@]}"; do
+        [[ -f "$video" ]] || continue
+        tentados=$((tentados + 1))
+        nome_limpo="${video%.*}"
+        arquivo_alvo="$PASTA_DESTINO/$nome_limpo$EXT_SAIDA"
+
+        # Evita colisão de nomes
+        if [ -e "$arquivo_alvo" ]; then
+            echo "Aviso: colisão de nome com '$nome_limpo$EXT_SAIDA', renomeando destino."
+            arquivo_alvo="$PASTA_DESTINO/${nome_limpo}_$(date +%s%N)$EXT_SAIDA"
+        fi
+
+        echo "Processando: [$video]"
+        destino_atual="$arquivo_alvo"
+
+        # Se o arquivo de entrada já está no formato de saída, apenas copia e injeta metadados
+        if [[ "${video##*.}" == "${FORMATO}" ]]; then
+            cp -p "$video" "$arquivo_alvo" || { echo "  -> Erro: falha ao copiar."; destino_atual=""; continue; }
+            echo "  -> Arquivo $FORMATO copiado."
+        else
+            if ! converter_video "$video" "$arquivo_alvo"; then
+                echo "  -> Erro: não foi possível converter [$video]. Pulando."
+                destino_atual=""
+                continue
+            fi
+        fi
+
+        # Injeta metadados com o título limpo
+        titulo_sanitizado=$(sanitize_title "$nome_limpo")
+        if injetar_metadados "$arquivo_alvo" "$titulo_sanitizado" "$FORMATO"; then
+            echo "  -> Sucesso! Arquivo salvo e metadados injetados."
+            sucesso=$((sucesso + 1))
+        else
+            echo "  -> Aviso: arquivo salvo, mas falha ao injetar metadados."
+            sucesso=$((sucesso + 1))  # a conversão/cópia foi bem-sucedida
+        fi
+
+        destino_atual=""
+    done
+done
+
+# ---------------------------------------------------------------
+# 8. Relatório final
+# ---------------------------------------------------------------
+if [ "$tentados" -eq 0 ]; then
+    echo "Nenhum arquivo de vídeo reconhecido foi encontrado neste diretório."
+else
+    echo "---------------------------------------------------"
+    echo "Operação concluída! $sucesso de $tentados vídeo(s) processado(s) com sucesso."
+    echo "Os arquivos padronizados ($FORMATO) encontram-se em: ./$PASTA_DESTINO/"
+fi
